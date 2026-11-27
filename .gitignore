@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.kilo/
+.venv/
+venv/
+*.rpb
+radmin_credentials.json
+config.dat
+*.zip
+*.7z
+*.exe
+*.dll
+
+# Local live-test / research scratch files
+telnet_mitm_capture.py
+test_telnet_live.py
+test_mcp_live.py
+RADMIN_adress copy 5.py
+radmin-protocol-research/
