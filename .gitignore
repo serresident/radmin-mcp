@@ -6,6 +6,7 @@ __pycache__/
 venv/
 *.rpb
 radmin_credentials.json
+radmin_credentials.json.*
 config.dat
 *.zip
 *.7z

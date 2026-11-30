@@ -22,31 +22,28 @@ if str(CURRENT_DIR) not in sys.path:
 from radmin_addressbook import find_host_username, parse_rpb, resolve_rpb_path
 from radmin_file_engine import RadminFileEngine
 from radmin_telnet_engine import RadminTelnetEngine
+from radmin_secure_credentials import CredentialStore
 
 CREDENTIALS_FILE = Path(
     os.getenv("RADMIN_CREDENTIALS_FILE")
-    or (CURRENT_DIR.parent.parent / "radmin_credentials.json")
+    or (CURRENT_DIR / "radmin_credentials.json")
 )
 
-# Persistent active Telnet sessions cache
+# Retained for compatibility with older callers; new commands use one-shot sessions.
 _telnet_sessions: Dict[str, RadminTelnetEngine] = {}
 
 
 def get_telnet_session(host: str, port: int = 4899) -> RadminTelnetEngine:
-    key = f"{host}|{port}"
-    engine = _telnet_sessions.get(key)
-    if engine and engine.is_alive():
-        return engine
-
-    # Need new session
     username, password = get_credentials_for_host(host, port)
     engine = RadminTelnetEngine(host, port)
     engine.connect(host, port, username, password)
-    _telnet_sessions[key] = engine
     return engine
 
 
 def load_credentials() -> Dict[str, str]:
+    # Plaintext JSON is a legacy compatibility path, enabled only explicitly.
+    if os.getenv("RADMIN_ALLOW_LEGACY_CREDENTIALS") != "1":
+        return {}
     if CREDENTIALS_FILE.is_file():
         try:
             with open(CREDENTIALS_FILE, "r", encoding="utf-8") as f:
@@ -57,16 +54,20 @@ def load_credentials() -> Dict[str, str]:
 
 
 def get_credentials_for_host(host: str, port: int = 4899) -> tuple[str, str]:
-    creds = load_credentials()
-    key = f"{host}|{port}"
-    raw = creds.get(key) or os.getenv(f"RADMIN_PASS_{host.replace('.', '_')}")
     env_user = os.getenv(f"RADMIN_USER_{host.replace('.', '_')}")
-
-    if raw and ":" in raw:
-        username, password = raw.split(":", 1)
-    else:
-        username = env_user or find_host_username(host, port) or "Administrator"
-        password = raw
+    password = os.getenv(f"RADMIN_PASS_{host.replace('.', '_')}")
+    username = env_user
+    if not password and os.name == "nt":
+        credential = CredentialStore().get(host, port)
+        if credential:
+            username, password = env_user or credential.username, credential.password
+    if not password:
+        raw = load_credentials().get(f"{host}|{port}")
+        if raw and ":" in raw:
+            username, password = raw.split(":", 1)
+        else:
+            password = raw
+    username = username or find_host_username(host, port) or "Administrator"
 
     if not password:
         raise ValueError(f"No credentials configured for Radmin target {host}:{port}")
@@ -219,12 +220,16 @@ def radmin_exec(host: str, command: str, port: int = 4899, timeout: float = 15.0
         timeout: Maximum seconds to wait for command execution (default 15.0).
     """
     engine = get_telnet_session(host, port)
-    output = engine.execute(command, timeout=timeout)
+    try:
+        output, exit_code = engine.execute_with_status(command, timeout=timeout)
+    finally:
+        engine.close()
     return {
-        "status": "success",
+        "status": "success" if exit_code == 0 else "command_failed",
         "host": host,
         "command": command,
         "output": output,
+        "exit_code": exit_code,
     }
 
 
@@ -304,6 +309,11 @@ def radmin_addressbook_list(
 
         cred_key = f"{entry['host']}|{entry['port']}"
         has_password = bool(creds.get(cred_key)) if not entry["is_group"] else False
+        if not entry["is_group"] and os.name == "nt" and entry["host"]:
+            try:
+                has_password = has_password or CredentialStore().get(entry["host"], entry["port"]) is not None
+            except (ValueError, TypeError):
+                pass
         items.append({
             "id": entry["id"],
             "name": entry["name"],

@@ -11,6 +11,7 @@ Implements the reverse-engineered encrypted Mode 2 wire protocol:
 """
 
 import hmac
+import math
 import re
 import secrets
 import socket
@@ -53,6 +54,20 @@ class RadminTelnetEngine:
         return self.sock is not None and self.channel is not None
 
     def connect(
+        self,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        username: str = "",
+        password: str = "",
+        timeout: Optional[float] = None,
+    ) -> bool:
+        try:
+            return self._connect(host, port, username, password, timeout)
+        except Exception:
+            self.close()
+            raise
+
+    def _connect(
         self,
         host: Optional[str] = None,
         port: Optional[int] = None,
@@ -127,12 +142,14 @@ class RadminTelnetEngine:
         self.banner = self._poll_until_prompt(timeout=min(self.timeout, 5.0))
         return True
 
-    def _exchange(self, payload: bytes) -> bytes:
+    def _exchange(self, payload: bytes, timeout: Optional[float] = None) -> bytes:
         """Sends one encrypted record and reads all immediately available 0x14 output."""
         if not self.sock or not self.channel:
             raise RuntimeError("Telnet session is not connected")
+        timeout = min(self.timeout, timeout) if timeout is not None else self.timeout
+        self.sock.settimeout(timeout)
         self.sock.sendall(self.channel.encode(payload))
-        resp = self.channel.read(self.sock, timeout=self.timeout)
+        resp = self.channel.read(self.sock, timeout=timeout)
         if not resp or resp[0] != 0x14:
             raise RuntimeError(f"Unexpected Telnet stream record: {resp.hex() if resp else 'empty'}")
         return resp[1:]
@@ -143,38 +160,64 @@ class RadminTelnetEngine:
         first = True
 
         while time.monotonic() < deadline:
-            data = self._exchange(initial_payload if first else b"\x14")
+            data = self._exchange(initial_payload if first else b"\x14", deadline - time.monotonic())
             first = False
             if data:
                 chunks.extend(data)
                 text = chunks.decode(self.encoding, errors="replace")
                 if PROMPT_RE.search(text):
-                    tail = self._exchange(b"\x14")
-                    if tail:
-                        chunks.extend(tail)
-                    break
+                    return text
             else:
                 time.sleep(0.05)
 
-        return chunks.decode(self.encoding, errors="replace")
+        raise TimeoutError("Timed out waiting for the remote shell prompt")
 
     def execute(self, command: str, timeout: float = 15.0) -> str:
         """Executes a command in the remote cmd.exe session and returns cleaned stdout."""
+        output, _ = self.execute_with_status(command, timeout)
+        return output
+
+    def execute_with_status(self, command: str, timeout: float = 15.0) -> tuple[str, Optional[int]]:
+        """Return output and 0 for success, or None for a confirmed nonzero exit."""
         if not self.is_alive():
             raise RuntimeError("Radmin Telnet session is not connected.")
+        if not isinstance(command, str) or not command.strip() or "\r" in command or "\n" in command:
+            raise ValueError("Command must be a non-empty single line")
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 300:
+            raise ValueError("Command timeout must be between 0 and 300 seconds")
 
-        payload = b"\x14" + (command + "\r\n").encode(self.encoding, errors="replace")
+        marker = "RADMIN_DONE_" + secrets.token_hex(16)
+        marker_command = f"if errorlevel 1 (echo {marker}:NONZERO) else if errorlevel 0 (echo {marker}:ZERO) else (echo {marker}:NONZERO)"
+        payload = b"\x14" + (command + "\r\n" + marker_command + "\r\n").encode(self.encoding)
+        marker_re = re.compile(r"(?:^|\n)" + re.escape(marker) + r":(ZERO|NONZERO)\r?\n")
+        deadline = time.monotonic() + timeout
+        chunks = bytearray()
+        first = True
         try:
-            raw_text = self._poll_until_prompt(timeout=timeout, initial_payload=payload)
-        except (OSError, EOFError, RuntimeError):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Command completion was not confirmed; its outcome is unknown")
+                data = self._exchange(payload if first else b"\x14", remaining)
+                first = False
+                chunks.extend(data)
+                if len(chunks) > 1024 * 1024:
+                    raise RuntimeError("Command output exceeded the 1 MiB limit; outcome is unknown")
+                text = chunks.decode(self.encoding, errors="replace")
+                match = marker_re.search(text)
+                if match and PROMPT_RE.search(text[match.end():]):
+                    output = text[:match.start()]
+                    if output.lower().startswith(command.lower()):
+                        output = output[len(command):]
+                    # cmd.exe may echo the second input line before printing its result.
+                    output = re.sub(r"(?:^|\r?\n)(?:[A-Za-z]:\\[^\r\n>]*>)?" + re.escape(marker_command) + r"\r?$", "", output)
+                    code = 0 if match.group(1) == "ZERO" else None
+                    return output.strip("\r\n"), code
+                if not data:
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        except Exception:
             self.close()
             raise
-
-        clean = raw_text
-        if clean.lower().startswith(command.lower()):
-            clean = clean[len(command):]
-        clean = PROMPT_RE.sub("", clean)
-        return clean.strip("\r\n")
 
     def close(self) -> None:
         if self.sock:
